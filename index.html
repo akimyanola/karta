@@ -117,9 +117,23 @@ li.h:first-child{padding-top:12px}
 #syncMsg{position:relative;max-width:680px;margin:0 auto;padding:16px 20px 0;font-size:14px;color:#b8f0ff}
 #syncMsg:empty{display:none}
 #lock label.small{font-size:18px;margin:16px 0 10px}
+#pin{width:100vw;height:100vh;height:100dvh;max-width:none;max-height:none;margin:0;padding:24px;border:0;background:#f0b3c2 url(rabbits.jpg) 0 0/340px;color:#5c1029}
+#pin[open]{display:grid;place-items:center}
+#pin form{width:min(100%,340px);background:#fffaf8;border-radius:22px;padding:24px;text-align:center}
+#pin label{display:block;font:400 24px/1.2 var(--serif);margin-bottom:16px}
+#pin input{width:100%;height:50px;border:1px solid #d9718f;border-radius:14px;background:#fff;color:#5c1029;font:18px var(--sans);text-align:center;padding:0 12px}
+#pin p{min-height:22px;margin:10px 0;font-size:15px}
+#pin button{width:100%;height:50px;border-radius:25px;background:#a81e4b;color:#fff;font-weight:600}
+#pin button:disabled{opacity:.6}
+#pin :focus-visible{outline-color:#a81e4b}
+#pin input{font-size:26px;letter-spacing:.35em;padding-left:.35em}
+#pin #forgot{background:none;color:#5c1029;font-weight:400;margin-top:8px}
+body.locked>:not(dialog){visibility:hidden!important}
+body.locked>:not(dialog) *{visibility:hidden!important}
+body.cover::after,body.locked::after{content:"";position:fixed;inset:0;z-index:99;background:#f0b3c2 url(rabbits.jpg) 0 0/340px}
 </style>
 </head>
-<body>
+<body class="locked">
 <header>
   <img src="icon.svg?v=2" alt=""><h1>Карта</h1>
   <nav role="tablist">
@@ -135,6 +149,15 @@ li.h:first-child{padding-top:12px}
     <input id="me" autocomplete="off" maxlength="40" placeholder="Имя или прозвище" required>
     <p id="wrong" role="alert"></p>
     <button>Войти</button>
+  </form>
+</dialog>
+<dialog id="pin">
+  <form>
+    <label for="digits" id="pinTitle">Ваш код</label>
+    <input id="digits" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off" required>
+    <p id="pinMsg" role="alert"></p>
+    <button>Войти</button>
+    <button type="button" id="forgot">Забыли код?</button>
   </form>
 </dialog>
 <main>
@@ -160,8 +183,8 @@ const $ = id => document.getElementById(id), KEY = 'karta-note', NAME = 'karta-n
 // Название приходит из зашифрованного файла после ввода слова.
 let appName = 'Карта';
 function setName(n) { appName = n; document.title = n; document.querySelector('h1').textContent = n; }
-let opened = false;
-try { const n = localStorage.getItem(NAME); if (n) { setName(n); opened = !!localStorage.getItem('karta-room'); } } catch {}
+let opened = false, locked = true;
+try { const n = localStorage.getItem(NAME); opened = !!n && !!localStorage.getItem('karta-room'); } catch {}
 // Порядок задаёт важность: при нехватке места первыми остаются верхние.
 const CITIES = [
   ['Москва', 37.62, 55.75], ['Санкт-Петербург', 30.32, 59.94], ['Новосибирск', 82.93, 55.03], ['Екатеринбург', 60.61, 56.84],
@@ -203,7 +226,7 @@ async function unseal(row) {
 }
 const dirty = () => pins.filter(p => !p.local && S.acked[p.id] !== (p.up || 1));
 async function sync() {
-  if (!opened || !room) return;
+  if (!opened || locked || !room) return;
   if (busy) { again = true; return; }
   busy = true; clearTimeout(syncTimer);
   try {
@@ -269,7 +292,16 @@ function applyRow(row, v) {
   return who === me ? '' : who + (mine ? ': изменена метка «' : ': новая метка «') + title(p) + '»';
 }
 addEventListener('online', () => sync());
-document.addEventListener('visibilitychange', () => sync());
+// Уходя из приложения, прячем экран; после минуты отсутствия снова спрашиваем код.
+let leftAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { leftAt = Date.now(); document.body.classList.add('cover'); }
+  else {
+    if (opened && !locked && Date.now() - leftAt > 60000) askPin();
+    document.body.classList.remove('cover');
+  }
+  sync();
+});
 setInterval(() => { if (!document.hidden) sync(); }, 5000);
 let current = null, placing = false, timer, map;
 
@@ -918,32 +950,103 @@ async function unlock(word) {
   const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt: raw.slice(0, 16), iterations: 600000 }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
   return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.slice(16, 28) }, key, raw.slice(28))));
 }
-if (!opened) {
-  const lock = $('lock'), btn = lock.querySelector('button');
+const lock = $('lock');
+function askWord() {
+  const btn = lock.querySelector('button');
+  let done = false;
+  $('wrong').textContent = '';
   $('me').value = me; lock.showModal(); $('word').focus();
   lock.oncancel = e => e.preventDefault();
-  lock.onclose = () => { if (!opened) lock.showModal(); };
+  lock.onclose = () => { if (!done) lock.showModal(); };
   lock.querySelector('form').onsubmit = async e => {
     e.preventDefault();
     btn.disabled = true; $('wrong').textContent = 'Проверяю…';
     try {
       const { name, pins: ready = [], room: r } = await unlock($('word').value);
       if (!r) throw new Error('room');
+      const same = opened && room?.token === r.token;
       setName(name); room = r; roomKey = null; me = $('me').value.trim();
+      if (!same) {
       S = { since: 0, acked: {}, dead: {}, fresh: true, seeds: ready.map(p => p.id) };
       pins = merge(ready).next; save(); saveSync();
+      }
       if (map) {
         markers.forEach(m => m.remove()); markers.clear(); pins.forEach(draw); arrange();
         if (pins.length) { const v = startView(); map.fitBounds(v.bounds, { ...v.fitBoundsOptions, duration: 0 }); }
       }
       try { localStorage.setItem(NAME, name); localStorage.setItem('karta-room', JSON.stringify(room)); localStorage.setItem('karta-me', me); } catch {}
-      opened = true; $('word').value = ''; lock.close(); sync();
+      opened = done = true; $('word').value = ''; lock.close(); newPin();
     } catch (err) {
       $('wrong').textContent = err.name === 'OperationError' ? 'Слово не подошло' : 'Не получилось загрузить. Проверьте интернет';
     }
     btn.disabled = false;
   };
 }
+// Личный код: на телефоне лежит только его отпечаток, сам код не сохраняется.
+const pin = $('pin');
+let pinMode = 'enter', firstTry = '', waitTimer;
+const readPin = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
+const savePin = (k, v) => { try { v ? localStorage.setItem(k, JSON.stringify(v)) : localStorage.removeItem(k); } catch {} };
+async function pinHash(code, salt) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(code), 'PBKDF2', false, ['deriveBits']);
+  return b64(new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: bytes(salt), iterations: 300000 }, base, 256)));
+}
+function showPin(mode, text = '') {
+  pinMode = mode; locked = true; document.body.classList.add('locked');
+  $('pinTitle').textContent = { enter: 'Ваш код', new: 'Придумайте код из 6 цифр', again: 'Повторите код' }[mode];
+  $('pinMsg').textContent = text; $('digits').value = '';
+  pin.querySelector('button').textContent = mode === 'enter' ? 'Войти' : 'Дальше';
+  $('forgot').hidden = mode !== 'enter';
+  if (!pin.open) pin.showModal();
+  $('digits').focus();
+}
+function askPin() { document.title = 'Карта'; showPin('enter'); waitPin(); }
+function newPin() { savePin('karta-pin'); savePin('karta-tries'); showPin('new', 'Он нужен при каждом входе. У каждого свой.'); }
+function waitPin() {
+  clearTimeout(waitTimer);
+  const left = Math.ceil(((readPin('karta-tries')?.until || 0) - Date.now()) / 1000), stop = pinMode === 'enter' && left > 0;
+  $('digits').disabled = pin.querySelector('button').disabled = stop;
+  if (stop) { $('pinMsg').textContent = 'Слишком много ошибок. Подождите ' + (left > 60 ? Math.ceil(left / 60) + ' мин' : left + ' с'); waitTimer = setTimeout(waitPin, 1000); }
+  else if ($('pinMsg').textContent.startsWith('Слишком')) { $('pinMsg').textContent = ''; $('digits').focus(); }
+}
+function letIn() {
+  locked = false; document.body.classList.remove('locked'); firstTry = ''; $('digits').value = ''; pin.close();
+  try { setName(localStorage.getItem(NAME) || appName); } catch {}
+  sync();
+}
+pin.oncancel = e => e.preventDefault();
+document.addEventListener('pointerdown', () => { if (locked && !pin.open && !lock.open) pin.showModal(); });
+pin.onclose = () => { if (locked && !lock.open) pin.showModal(); };
+$('digits').oninput = e => { e.target.value = e.target.value.replace(/\D/g, ''); if (e.target.value.length === 6) pin.querySelector('form').requestSubmit(); };
+$('forgot').onclick = () => { askWord(); pin.close(); };
+let checking = false;
+pin.querySelector('form').onsubmit = async e => {
+  e.preventDefault();
+  const code = $('digits').value;
+  if (checking || !/^\d{6}$/.test(code)) return;
+  if (pinMode === 'enter' && (readPin('karta-tries')?.until || 0) > Date.now()) { waitPin(); return; }
+  checking = true;
+  try {
+    if (pinMode === 'new') { firstTry = code; showPin('again'); }
+    else if (pinMode === 'again') {
+      if (code !== firstTry) showPin('new', 'Коды не совпали. Придумайте ещё раз.');
+      else {
+        const salt = b64(crypto.getRandomValues(new Uint8Array(16)));
+        savePin('karta-pin', { salt, hash: await pinHash(code, salt) });
+        letIn();
+      }
+    } else {
+      const saved = readPin('karta-pin'), n = (readPin('karta-tries')?.n || 0) + 1;
+      // Попытка засчитывается до проверки, чтобы её нельзя было обойти перезагрузкой.
+      savePin('karta-tries', { n, until: n < 5 ? 0 : Date.now() + Math.min(900, 30 * 2 ** (n - 5)) * 1000 });
+      if (saved && await pinHash(code, saved.salt) === saved.hash) { savePin('karta-tries'); letIn(); }
+      else { showPin('enter', 'Код не подошёл'); waitPin(); }
+    }
+  } finally { checking = false; }
+};
+if (!opened) askWord();
+else if (readPin('karta-pin')) askPin();
+else newPin();
 start().catch(() => say('Карта не загрузилась. Проверьте интернет и обновите страницу'));
 </script>
 </body>
