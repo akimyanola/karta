@@ -114,6 +114,9 @@ li.h:first-child{padding-top:12px}
 #lock button{width:100%;height:50px;border-radius:25px;background:#a81e4b;color:#fff;font-weight:600}
 #lock button:disabled{opacity:.6}
 #lock :focus-visible{outline-color:#a81e4b}
+#syncMsg{position:relative;max-width:680px;margin:0 auto;padding:16px 20px 0;font-size:14px;color:#b8f0ff}
+#syncMsg:empty{display:none}
+#lock label.small{font-size:18px;margin:16px 0 10px}
 </style>
 </head>
 <body>
@@ -128,6 +131,8 @@ li.h:first-child{padding-top:12px}
   <form>
     <label for="word">Кодовое слово</label>
     <input id="word" type="password" autocomplete="off" autocapitalize="none" required>
+    <label for="me" class="small">Как вас подписывать</label>
+    <input id="me" autocomplete="off" maxlength="40" placeholder="Имя или прозвище" required>
     <p id="wrong" role="alert"></p>
     <button>Войти</button>
   </form>
@@ -143,10 +148,10 @@ li.h:first-child{padding-top:12px}
   <div class="adds" id="adds"><button id="add" aria-pressed="false"><img src="pin.svg?v=3" alt=""><span>Уже было</span></button><button id="addPlan" aria-pressed="false"><img src="pin-plan.svg" alt=""><span>Ещё будет</span></button></div>
   <form id="sheet" hidden>
     <div class="top"><div class="kind" role="group" aria-label="Было или будет"><button type="button" id="isDone"><img src="pin.svg?v=3" alt="">Было</button><button type="button" id="isPlan"><img src="pin-plan.svg" alt="">Будет</button></div><input type="date" id="date" aria-label="Дата"></div>
-    <textarea id="text" aria-label="Заметка" placeholder="Что здесь было?"></textarea>
+    <textarea id="text" maxlength="10000" aria-label="Заметка" placeholder="Что здесь было?"></textarea>
     <div class="row"><button type="button" id="del">Удалить</button><button type="button" id="more">Ещё одна здесь</button><button id="save">Готово</button></div>
   </form>
-  <section id="notes" hidden><p id="empty">Пока пусто. Поставьте первую булавку на карте: розовую, если уже было, или голубую для планов.</p><div id="export"><span>Сохранить список</span><button id="toPdf">PDF</button><button id="toTxt">Текст</button><button id="fromPdf">Загрузить из PDF</button><input type="file" id="pdfFile" accept="application/pdf,.pdf" hidden><p id="exMsg" role="status"></p><p>В сохранённом PDF лежат и сами заметки. На новом телефоне нажмите «Загрузить из PDF» и выберите этот файл.</p></div>
+  <section id="notes" hidden><p id="empty">Пока пусто. Поставьте первую булавку на карте: розовую, если уже было, или голубую для планов.</p><p id="syncMsg" role="status"></p><div id="export"><span>Сохранить список</span><button id="toPdf">PDF</button><button id="toTxt">Текст</button><button id="fromPdf">Загрузить из PDF</button><input type="file" id="pdfFile" accept="application/pdf,.pdf" hidden><p id="exMsg" role="status"></p><p>В сохранённом PDF лежат и сами заметки. На новом телефоне нажмите «Загрузить из PDF» и выберите этот файл.</p></div>
     <ol id="list"></ol></section>
 </main>
 <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
@@ -156,7 +161,7 @@ const $ = id => document.getElementById(id), KEY = 'karta-note', NAME = 'karta-n
 let appName = 'Карта';
 function setName(n) { appName = n; document.title = n; document.querySelector('h1').textContent = n; }
 let opened = false;
-try { const n = localStorage.getItem(NAME); if (n) { setName(n); opened = true; } } catch {}
+try { const n = localStorage.getItem(NAME); if (n) { setName(n); opened = !!localStorage.getItem('karta-room'); } } catch {}
 // Порядок задаёт важность: при нехватке места первыми остаются верхние.
 const CITIES = [
   ['Москва', 37.62, 55.75], ['Санкт-Петербург', 30.32, 59.94], ['Новосибирск', 82.93, 55.03], ['Екатеринбург', 60.61, 56.84],
@@ -176,10 +181,103 @@ const CITIES = [
 let pins = [];
 try { pins = JSON.parse(localStorage.getItem(KEY)) || []; } catch {}
 const markers = new Map();
+// Общая карта: в базе лежат только записи, зашифрованные на телефоне. Ключ приходит из файла, закрытого кодовым словом.
+const SYNC_URL = 'https://mdwzrmfdhzhmdodlhekl.supabase.co/rest/v1/rpc/karta_sync', SYNC_KEY = 'sb_publishable_ziQ1dANDOGLcxnp4b-dPMA_nJS0epzf';
+let room = null, roomKey = null, me = '', S = { since: 0, acked: {}, dead: {}, fresh: true, seeds: [] }, syncTimer, busy = false, again = false;
+try {
+  room = JSON.parse(localStorage.getItem('karta-room')); me = localStorage.getItem('karta-me') || '';
+  S = JSON.parse(localStorage.getItem('karta-sync')) || S;
+} catch {}
+function saveSync() { try { localStorage.setItem('karta-sync', JSON.stringify(S)); } catch {} }
+function syncSoon(ms) { clearTimeout(syncTimer); syncTimer = setTimeout(sync, ms); }
+const b64 = u => { let t = ''; for (const b of u) t += String.fromCharCode(b); return btoa(t); };
+const bytes = t => Uint8Array.from(atob(t), c => c.charCodeAt(0));
+async function seal(id, up, value) {
+  const iv = crypto.getRandomValues(new Uint8Array(12)), aad = new TextEncoder().encode(id + '|' + up);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, roomKey, new TextEncoder().encode(JSON.stringify(value))));
+  return { id, up, data: b64(iv) + '.' + b64(ct) };
+}
+async function unseal(row) {
+  const [iv, ct] = row.data.split('.').map(bytes);
+  return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(row.id + '|' + row.up) }, roomKey, ct)));
+}
+const dirty = () => pins.filter(p => !p.local && S.acked[p.id] !== (p.up || 1));
+async function sync() {
+  if (!opened || !room) return;
+  if (busy) { again = true; return; }
+  busy = true; clearTimeout(syncTimer);
+  try {
+    roomKey ||= await crypto.subtle.importKey('raw', bytes(room.key), 'AES-GCM', false, ['encrypt', 'decrypt']);
+    const first = S.fresh, changes = [];
+    if (!first) {
+      for (const [id, up] of Object.entries(S.dead).slice(0, 50)) changes.push(await seal(id, up, { del: true, ed: me }));
+      for (const p of dirty().slice(0, 50)) {
+        const { id, up, local, ...rest } = p, c = await seal(id, up || 1, rest);
+        if (c.data.length > 80000 || id.length > 64) p.local = true; else changes.push(c);
+      }
+    }
+    const res = await fetch(SYNC_URL, { method: 'POST', headers: { apikey: SYNC_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify({ p_token: room.token, p_since: S.since, p_changes: changes }), signal: AbortSignal.timeout?.(20000) });
+    if (!res.ok) throw new Error(res.status);
+    const { rows } = await res.json(), news = [];
+    for (const row of rows) {
+      const value = await unseal(row).catch(() => null), n = value && applyRow(row, value);
+      if (n) news.push(n);
+      S.since = Math.max(S.since, row.seq);
+    }
+    if (first) {
+      const mine = pins.filter(p => !S.acked[p.id] && !S.seeds.includes(p.id));
+      if (mine.length && !confirm('На этом телефоне уже есть ваши записи (' + mine.length + '). Показать их второму человеку? Если отменить, они останутся только у вас.')) mine.forEach(p => p.local = true);
+      S.fresh = false; again = true;
+    }
+    save(); saveSync();
+    if (rows.length && map) { arrange(); if (current) markers.get(current.id)?.getElement().classList.add('active'); }
+    if (news.length) {
+      if (!$('notes').hidden) list();
+      if (!first && !placing) say(news.length === 1 ? news[0] : 'Новое на общей карте: ' + news.length, 6000);
+    }
+    $('syncMsg').textContent = 'Общая карта обновлена в ' + new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+    if (Object.keys(S.dead).length || dirty().length) again = true;
+  } catch {
+    $('syncMsg').textContent = 'Нет связи с общей картой. Записи сохранены на этом телефоне и отправятся позже.';
+  }
+  busy = false;
+  if (again) { again = false; syncSoon(400); }
+}
+// Возвращает текст новости, если запись изменил другой человек.
+function applyRow(row, v) {
+  const { id, up } = row, mine = pins.find(p => p.id === id), who = v.ed || v.by || 'Второй человек';
+  if (S.dead[id] !== undefined) {
+    if (up < S.dead[id]) return;
+    delete S.dead[id];
+    if (v.del) { S.acked[id] = up; return; }
+  }
+  S.acked[id] = up;
+  if (mine && (mine.up || 1) >= up) return;
+  if (v.del) {
+    if (!mine) return;
+    if (current === mine) { current = null; $('sheet').hidden = true; $('adds').hidden = false; }
+    markers.get(id)?.remove(); markers.delete(id);
+    pins = pins.filter(p => p !== mine);
+    return who === me ? '' : who + ': удалена метка «' + title(mine) + '»';
+  }
+  const got = clean([{ ...v, id, up }])[0];
+  if (!got) return;
+  const p = mine || got;
+  if (mine) { for (const k of Object.keys(mine)) delete mine[k]; Object.assign(mine, got); } else pins.push(p);
+  if (map) { markers.get(id)?.remove(); draw(p); }
+  if (current === p) { kept = null; showKind(); $('text').value = p.note; }
+  return who === me ? '' : who + (mine ? ': изменена метка «' : ': новая метка «') + title(p) + '»';
+}
+addEventListener('online', () => sync());
+document.addEventListener('visibilitychange', () => sync());
+setInterval(() => { if (!document.hidden) sync(); }, 5000);
 let current = null, placing = false, timer, map;
 
 function say(t, ms) { clearTimeout(timer); $('msg').textContent = t; if (ms) timer = setTimeout(() => $('msg').textContent = '', ms); }
-function store() {
+function store() { save(); syncSoon(1200); }
+// Каждая правка получает время новее прежнего: по нему телефоны решают, чья версия последняя.
+function touch(p) { p.up = Math.max(Date.now(), (p.up || 0) + 1); if (me) p.ed = me; }
+function save() {
   try { localStorage.setItem(KEY, JSON.stringify(pins)); }
   catch { say('Не удалось сохранить: браузер запретил хранение данных'); }
 }
@@ -489,7 +587,8 @@ async function search(raw) {
   showFound([foundText(got.every(g => g.status === 'rejected') ? 'Поиск не ответил. Проверьте интернет и попробуйте ещё раз.' : 'Ничего не нашлось. Попробуйте добавить город.')]);
 }
 function addPin(lng, lat, place, plan) {
-  const p = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), lng, lat, place, note: '', at: plan ? null : Date.now(), ...(plan ? { plan: true } : {}) };
+  const p = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), lng, lat, place, note: '', at: plan ? null : Date.now(), ...(plan ? { plan: true } : {}), ...(me ? { by: me } : {}) };
+  touch(p);
   pins.push(p); store(); navigator.storage?.persist?.(); draw(p); arrange(); clearTarget();
   say('Готово. Нажмите на булавку, чтобы записать заметку', 4000);
   return p;
@@ -506,7 +605,7 @@ function setPlacing(kind) {
 function commit() {
   if (!current) return;
   const note = $('text').value.trim();
-  if (note !== current.note) { current.note = note; current.up = Date.now(); }
+  if (note !== current.note) { current.note = note; touch(current); }
   store();
 }
 function close() {
@@ -530,7 +629,7 @@ function setKind(plan) {
   else if (current.at == null || isoDay(current.at) > today) current.at = Date.now();
   kept = { at: before };
   if (plan) current.plan = true; else delete current.plan;
-  current.up = Date.now(); store(); showKind();
+  touch(current); store(); showKind();
   const el = markers.get(current.id)?.getElement();
   if (el) { el.querySelector('img').src = pinOf(plan); el.setAttribute('aria-label', (plan ? 'Будет: ' : 'Было: ') + title(current)); }
 }
@@ -577,12 +676,15 @@ function pack(list) {
   for (const b of new TextEncoder().encode(JSON.stringify(list))) bin += String.fromCharCode(b);
   return btoa(bin);
 }
+function clean(list) {
+  return list.filter(p => p && Number.isFinite(p.lng) && Math.abs(p.lng) <= 180 && Number.isFinite(p.lat) && Math.abs(p.lat) <= 90 && (p.at === null && p.plan === true || Number.isFinite(p.at) && Math.abs(p.at) < 8.64e15))
+    .map(p => ({ id: String(p.id || ''), lng: p.lng, lat: p.lat, place: String(p.place || ''), note: String(p.note || ''), at: p.at, ...(p.plan === true ? { plan: true } : {}), ...(p.by ? { by: String(p.by).slice(0, 40) } : {}), ...(p.ed ? { ed: String(p.ed).slice(0, 40) } : {}), ...(Number.isFinite(p.up) ? { up: p.up } : {}) }));
+}
 function unpack(text) {
   const m = text.match(/MAPNOTES1:([A-Za-z0-9+/=]+):END/);
   if (!m) return null;
   const list = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(m[1]), c => c.charCodeAt(0))));
-  return list.filter(p => p && Number.isFinite(p.lng) && Math.abs(p.lng) <= 180 && Number.isFinite(p.lat) && Math.abs(p.lat) <= 90 && (p.at === null && p.plan === true || Number.isFinite(p.at) && Math.abs(p.at) < 8.64e15))
-    .map(p => ({ id: String(p.id || ''), lng: p.lng, lat: p.lat, place: String(p.place || ''), note: String(p.note || ''), at: p.at, ...(p.plan === true ? { plan: true } : {}), ...(Number.isFinite(p.up) ? { up: p.up } : {}) }));
+  return clean(list);
 }
 // Уже имеющиеся записи не теряются: побеждает более поздняя правка, а при сомнении остаются обе.
 function merge(list) {
@@ -606,10 +708,12 @@ async function fromPdf(file) {
   if (!got) return say("В этом файле нет заметок для загрузки. Подойдёт только PDF, сохранённый в приложении после этого обновления.");
   const { next, added, changed } = merge(got);
   if (!added && !changed) return say("Все заметки из этого файла уже есть.");
+  const had = new Set(pins.map(p => p.id));
+  for (const p of next) if (!had.has(p.id)) { touch(p); delete S.dead[p.id]; }
   try { localStorage.setItem(KEY, JSON.stringify(next)); } catch { return say("Не хватило места: заметки не сохранились."); }
   navigator.storage?.persist?.();
   markers.forEach(m => m.remove()); markers.clear();
-  pins = next;
+  pins = next; saveSync(); syncSoon(300);
   if (map) { pins.forEach(draw); arrange(); }
   list();
   say('Загружено новых: ' + added + (changed ? ', обновлено: ' + changed : ''));
@@ -695,7 +799,7 @@ function list() {
     const n = document.createElement('span'), box = document.createElement('span'), t = document.createElement('span'), s = document.createElement('small');
     n.className = 'n'; n.textContent = i + 1;
     t.className = p.note ? 't' : 't none'; t.textContent = p.note || 'Без заметки';
-    s.textContent = title(p) + ' · ' + date(p);
+    s.textContent = [title(p), date(p), p.by, p.local && 'только на этом телефоне'].filter(Boolean).join(' · ');
     box.append(t, s); b.append(n, box); li.append(b);
     b.onclick = () => { tab(false); map?.jumpTo({ center: [p.lng, p.lat], zoom: Math.max(map.getZoom(), 14) }); open(p); };
     return li;
@@ -716,12 +820,12 @@ $('pdfFile').onchange = async e => { const f = e.target.files[0]; e.target.value
 $('toTxt').onclick = e => exportAs(e.currentTarget, () => new Blob(['\ufeff' + asText()], { type: 'text/plain;charset=utf-8' }), 'txt');
 $('tabMap').onclick = () => tab(false);
 $('tabNotes').onclick = () => tab(true);
-$('text').oninput = () => { if (current) { current.note = $('text').value; current.up = Date.now(); store(); } };
+$('text').oninput = () => { if (current) { current.note = $('text').value; touch(current); store(); } };
 $('date').onchange = () => {
   const v = $('date').value;
   if (!current) return;
   if (!v && !current.plan) return showKind();
-  current.at = v ? new Date(v + 'T12:00').getTime() : null; current.up = Date.now(); kept = null; store();
+  current.at = v ? new Date(v + 'T12:00').getTime() : null; touch(current); kept = null; store();
   $('date').classList.toggle('none', !v);
 };
 $('isDone').onclick = () => setKind(false);
@@ -733,8 +837,9 @@ $('more').onclick = () => {
   close(); open(addPin(lng, lat, place, plan));
 };
 $('del').onclick = () => {
-  if (!current || !confirm('Удалить булавку и заметку? Вернуть их будет нельзя.')) return;
+  if (!current || !confirm(current.local ? 'Удалить булавку и заметку? Вернуть их будет нельзя.' : 'Удалить булавку и заметку у вас обоих? Вернуть их будет нельзя.')) return;
   const p = current; close();
+  if (!p.local) { S.dead[p.id] = Math.max(Date.now(), (p.up || 0) + 1); delete S.acked[p.id]; saveSync(); }
   markers.get(p.id)?.remove(); markers.delete(p.id);
   pins = pins.filter(x => x !== p); store(); arrange();
 };
@@ -815,22 +920,24 @@ async function unlock(word) {
 }
 if (!opened) {
   const lock = $('lock'), btn = lock.querySelector('button');
-  lock.showModal();
+  $('me').value = me; lock.showModal(); $('word').focus();
   lock.oncancel = e => e.preventDefault();
   lock.onclose = () => { if (!opened) lock.showModal(); };
   lock.querySelector('form').onsubmit = async e => {
     e.preventDefault();
     btn.disabled = true; $('wrong').textContent = 'Проверяю…';
     try {
-      const { name, pins: ready = [] } = await unlock($('word').value);
-      setName(name);
-      pins = merge(ready).next; store();
+      const { name, pins: ready = [], room: r } = await unlock($('word').value);
+      if (!r) throw new Error('room');
+      setName(name); room = r; roomKey = null; me = $('me').value.trim();
+      S = { since: 0, acked: {}, dead: {}, fresh: true, seeds: ready.map(p => p.id) };
+      pins = merge(ready).next; save(); saveSync();
       if (map) {
         markers.forEach(m => m.remove()); markers.clear(); pins.forEach(draw); arrange();
         if (pins.length) { const v = startView(); map.fitBounds(v.bounds, { ...v.fitBoundsOptions, duration: 0 }); }
       }
-      try { localStorage.setItem(NAME, name); } catch {}
-      opened = true; $('word').value = ''; lock.close();
+      try { localStorage.setItem(NAME, name); localStorage.setItem('karta-room', JSON.stringify(room)); localStorage.setItem('karta-me', me); } catch {}
+      opened = true; $('word').value = ''; lock.close(); sync();
     } catch (err) {
       $('wrong').textContent = err.name === 'OperationError' ? 'Слово не подошло' : 'Не получилось загрузить. Проверьте интернет';
     }
