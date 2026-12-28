@@ -131,6 +131,8 @@ li.h:first-child{padding-top:12px}
 body.locked>:not(dialog){visibility:hidden!important}
 body.locked>:not(dialog) *{visibility:hidden!important}
 body.cover::after,body.locked::after{content:"";position:fixed;inset:0;z-index:99;background:#f0b3c2 url(rabbits.jpg) 0 0/340px}
+#pinStep{display:block;font-size:15px;margin-bottom:6px}
+#pinStep:empty{display:none}
 </style>
 </head>
 <body class="locked">
@@ -152,7 +154,8 @@ body.cover::after,body.locked::after{content:"";position:fixed;inset:0;z-index:9
   </form>
 </dialog>
 <dialog id="pin">
-  <form>
+  <form novalidate>
+    <span id="pinStep"></span>
     <label for="digits" id="pinTitle">Ваш код</label>
     <input id="digits" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off" required>
     <p id="pinMsg" role="alert"></p>
@@ -994,15 +997,18 @@ async function pinHash(code, salt) {
 }
 function showPin(mode, text = '') {
   pinMode = mode; locked = true; document.body.classList.add('locked');
-  $('pinTitle').textContent = { enter: 'Ваш код', new: 'Придумайте код из 6 цифр', again: 'Повторите код' }[mode];
+  $('pinTitle').textContent = { enter: 'Ваш код', new: 'Придумайте код из 6 цифр', again: 'Введите тот же код ещё раз' }[mode];
+  $('pinStep').textContent = { enter: '', new: 'Шаг 1 из 2', again: 'Шаг 2 из 2' }[mode];
   $('pinMsg').textContent = text; $('digits').value = '';
-  pin.querySelector('button').textContent = mode === 'enter' ? 'Войти' : 'Дальше';
+  // Пока код придумывают, цифры видны, чтобы не ошибиться.
+  $('digits').type = mode === 'enter' ? 'password' : 'text';
+  pin.querySelector('button').textContent = { enter: 'Войти', new: 'Дальше', again: 'Сохранить и войти' }[mode];
   $('forgot').hidden = mode !== 'enter';
   if (!pin.open) pin.showModal();
   $('digits').focus();
 }
 function askPin() { document.title = 'Карта'; showPin('enter'); waitPin(); }
-function newPin() { savePin('karta-pin'); savePin('karta-tries'); showPin('new', 'Он нужен при каждом входе. У каждого свой.'); }
+function newPin() { savePin('karta-pin'); savePin('karta-tries'); showPin('new', 'Любые цифры, у каждого свои. Запомните их: они нужны при каждом входе.'); }
 function waitPin() {
   clearTimeout(waitTimer);
   const left = Math.ceil(((readPin('karta-tries')?.until || 0) - Date.now()) / 1000), stop = pinMode === 'enter' && left > 0;
@@ -1018,19 +1024,20 @@ function letIn() {
 pin.oncancel = e => e.preventDefault();
 document.addEventListener('pointerdown', () => { if (locked && !pin.open && !lock.open) pin.showModal(); });
 pin.onclose = () => { if (locked && !lock.open) pin.showModal(); };
-$('digits').oninput = e => { e.target.value = e.target.value.replace(/\D/g, ''); if (e.target.value.length === 6) pin.querySelector('form').requestSubmit(); };
+$('digits').oninput = e => { e.target.value = e.target.value.replace(/\D/g, ''); if (pinMode === 'enter' && e.target.value.length === 6) pin.querySelector('form').requestSubmit(); };
 $('forgot').onclick = () => { askWord(); pin.close(); };
 let checking = false;
 pin.querySelector('form').onsubmit = async e => {
   e.preventDefault();
   const code = $('digits').value;
+  if (code.length < 6) { $('pinMsg').textContent = 'Не хватает цифр: их должно быть 6.'; return; }
   if (checking || !/^\d{6}$/.test(code)) return;
   if (pinMode === 'enter' && (readPin('karta-tries')?.until || 0) > Date.now()) { waitPin(); return; }
   checking = true;
   try {
-    if (pinMode === 'new') { firstTry = code; showPin('again'); }
+    if (pinMode === 'new') { firstTry = code; showPin('again', 'Те же 6 цифр, что вы только что придумали.'); }
     else if (pinMode === 'again') {
-      if (code !== firstTry) showPin('new', 'Коды не совпали. Придумайте ещё раз.');
+      if (code !== firstTry) showPin('new', 'Цифры в двух шагах не совпали. Начните заново: придумайте 6 цифр.');
       else {
         const salt = b64(crypto.getRandomValues(new Uint8Array(16)));
         savePin('karta-pin', { salt, hash: await pinHash(code, salt) });
@@ -1041,7 +1048,7 @@ pin.querySelector('form').onsubmit = async e => {
       // Попытка засчитывается до проверки, чтобы её нельзя было обойти перезагрузкой.
       savePin('karta-tries', { n, until: n < 5 ? 0 : Date.now() + Math.min(900, 30 * 2 ** (n - 5)) * 1000 });
       if (saved && await pinHash(code, saved.salt) === saved.hash) { savePin('karta-tries'); letIn(); }
-      else { showPin('enter', 'Код не подошёл'); waitPin(); }
+      else { showPin('enter', 'Код не подошёл. Нужен тот, что вы придумали на этом телефоне.'); waitPin(); }
     }
   } finally { checking = false; }
 };
