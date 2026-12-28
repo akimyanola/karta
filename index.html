@@ -182,7 +182,8 @@ body.cover::after,body.locked::after{content:"";position:fixed;inset:0;z-index:9
 const $ = id => document.getElementById(id), KEY = 'karta-note', NAME = 'karta-name';
 // Название приходит из зашифрованного файла после ввода слова.
 let appName = 'Карта';
-function setName(n) { appName = n; document.title = n; document.querySelector('h1').textContent = n; }
+// Название одно для всех, в том числе там, где на телефоне сохранилось прежнее.
+function setName() { const n = 'Sex Map'; appName = n; document.title = n; document.querySelector('h1').textContent = n; }
 let opened = false, locked = true;
 try { const n = localStorage.getItem(NAME); opened = !!n && !!localStorage.getItem('karta-room'); } catch {}
 // Порядок задаёт важность: при нехватке места первыми остаются верхние.
